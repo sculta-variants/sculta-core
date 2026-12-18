@@ -1,0 +1,18 @@
+[package]
+name = "sculta-core"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+sculta-lint.workspace = true
+sculta-mcp.workspace = true
+sculta-meta.workspace = true
+sculta-proof.workspace = true
+sculta-tx.workspace = true
+
+[lints]
+workspace = true
