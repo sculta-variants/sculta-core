@@ -13,14 +13,28 @@ use sha2::{Digest, Sha256};
 /// Current sidecar schema version string.
 pub const SCHEMA_VERSION: &str = "1.0";
 
+/// Current version lockfile schema version string.
+pub const LOCK_SCHEMA_VERSION: &str = "1.0";
+
 /// Suffix appended to exported artifact paths to form the sidecar path.
 pub const SIDECAR_SUFFIX: &str = ".sculta-meta.json";
+
+/// Suffix appended to document source paths to form the version lockfile path.
+pub const LOCK_SUFFIX: &str = ".sculta-lock.json";
 
 /// Returns the `.sculta-meta.json` sidecar path associated with `artifact_path`.
 #[must_use]
 pub fn sidecar_path_for(artifact_path: &Path) -> PathBuf {
     let mut path = artifact_path.as_os_str().to_os_string();
     path.push(SIDECAR_SUFFIX);
+    PathBuf::from(path)
+}
+
+/// Returns the `.sculta-lock.json` version lockfile path associated with `doc_path`.
+#[must_use]
+pub fn lock_path_for(doc_path: &Path) -> PathBuf {
+    let mut path = doc_path.as_os_str().to_os_string();
+    path.push(LOCK_SUFFIX);
     PathBuf::from(path)
 }
 
@@ -141,6 +155,181 @@ pub struct Keepout3D {
     pub layer: String,
 }
 
+/// Document version and date-lock metadata recorded inside [`ScultaMeta`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionMeta {
+    /// Declared document version string (e.g., `"1.0.0"`).
+    pub version: String,
+    /// Document lifecycle status (`"draft"` or `"final"`).
+    pub status: String,
+    /// Resolved ISO-8601 UTC date (`YYYY-MM-DD`) used for compilation and PDF metadata.
+    pub date: String,
+    /// Whether this version is locked/finalized in a `.sculta-lock.json` lockfile or declared final.
+    pub finalized: bool,
+}
+
+/// Locked entry inside [`VersionLockFile`] binding a finalized version to its date and hashes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionLockEntry {
+    /// Pinned ISO-8601 UTC date (`YYYY-MM-DD`).
+    pub date: String,
+    /// Hex SHA-256 of the primary source document at finalization.
+    pub source_sha256: String,
+    /// Optional hex SHA-256 digest of sorted referenced external assets and included files.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assets_sha256: Option<String>,
+}
+
+/// Deterministic version lockfile (`<doc>.sculta-lock.json`) preventing silent mutation
+/// of finalized versions and locking `datetime.today()` / PDF timestamps.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VersionLockFile {
+    /// Lockfile schema version (must equal [`LOCK_SCHEMA_VERSION`]).
+    pub schema_version: String,
+    /// Tool identifier that owns this lockfile (e.g., `"sculta-doc"`).
+    pub tool: String,
+    /// Map of finalized version string -> locked date + provenance hashes.
+    #[serde(default)]
+    pub versions: BTreeMap<String, VersionLockEntry>,
+}
+
+impl VersionLockFile {
+    /// Creates an empty version lockfile owned by `tool`.
+    #[must_use]
+    pub fn new(tool: impl Into<String>) -> Self {
+        Self {
+            schema_version: String::from(LOCK_SCHEMA_VERSION),
+            tool: tool.into(),
+            versions: BTreeMap::new(),
+        }
+    }
+
+    /// Validates lockfile schema version, tool identity, and every locked version entry.
+    pub fn validate(&self) -> Result<(), MetaError> {
+        if self.schema_version != LOCK_SCHEMA_VERSION {
+            return Err(MetaError::InvalidSchema(format!(
+                "unsupported lock schema_version `{}`, expected `{LOCK_SCHEMA_VERSION}`",
+                self.schema_version
+            )));
+        }
+        if self.tool.trim().is_empty() {
+            return Err(MetaError::InvalidSchema(String::from(
+                "lockfile tool must not be empty",
+            )));
+        }
+        for (version, entry) in &self.versions {
+            if version.trim().is_empty() {
+                return Err(MetaError::InvalidSchema(String::from(
+                    "locked version key must not be empty",
+                )));
+            }
+            if entry.date.trim().is_empty() {
+                return Err(MetaError::InvalidSchema(format!(
+                    "locked version `{version}` must specify a non-empty date"
+                )));
+            }
+            if entry.source_sha256.trim().is_empty() {
+                return Err(MetaError::InvalidSchema(format!(
+                    "locked version `{version}` must specify a non-empty source_sha256"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads and validates a `.sculta-lock.json` file from `path`.
+    pub fn read_from_path(path: &Path) -> Result<Self, MetaError> {
+        let raw = fs::read_to_string(path)?;
+        let parsed: Self = serde_json::from_str(&raw)?;
+        parsed.validate()?;
+        Ok(parsed)
+    }
+
+    /// Validates and writes this lockfile to `path` as pretty JSON with trailing newline.
+    pub fn write_to_path(&self, path: &Path) -> Result<(), MetaError> {
+        self.validate()?;
+        if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let mut json = serde_json::to_string_pretty(self)?;
+        json.push('\n');
+        fs::write(path, json)?;
+        Ok(())
+    }
+
+    /// Records `version` as finalized with `entry`.
+    ///
+    /// Idempotent when re-finalizing an identical `(date, source_sha256, assets_sha256)` entry,
+    /// and rejects silently overwriting an existing finalized version with different content.
+    pub fn record_finalized(
+        &mut self,
+        version: &str,
+        entry: VersionLockEntry,
+    ) -> Result<(), MetaError> {
+        let ver = version.trim();
+        if ver.is_empty() {
+            return Err(MetaError::InvalidSchema(String::from(
+                "version must not be empty when finalizing",
+            )));
+        }
+        if entry.date.trim().is_empty() || entry.source_sha256.trim().is_empty() {
+            return Err(MetaError::InvalidSchema(format!(
+                "finalized version `{ver}` requires non-empty date and source_sha256"
+            )));
+        }
+        if let Some(existing) = self.versions.get(ver) {
+            if existing == &entry {
+                return Ok(());
+            }
+            return Err(MetaError::InvalidSchema(format!(
+                "Version `{ver}` is already finalized in lockfile (locked on {}); bump `version` for new edits.",
+                existing.date
+            )));
+        }
+        self.versions.insert(ver.to_owned(), entry);
+        Ok(())
+    }
+
+    /// Verifies active document metadata and provenance hashes against any finalized entry for `version`.
+    pub fn verify_against(
+        &self,
+        version: &str,
+        status: &str,
+        explicit_date: Option<&str>,
+        source_sha256: &str,
+        assets_sha256: Option<&str>,
+    ) -> Result<Option<&VersionLockEntry>, String> {
+        let Some(entry) = self.versions.get(version) else {
+            return Ok(None);
+        };
+
+        if status != "final" {
+            return Err(format!(
+                "Version `{version}` is already finalized in lockfile (locked on {}); bump `version` for a new draft.",
+                entry.date
+            ));
+        }
+
+        if let Some(date) = explicit_date
+            && date != entry.date
+        {
+            return Err(format!(
+                "Version `{version}` is finalized with locked date `{}`, but source specifies `{date}`; bump `version` to change date.",
+                entry.date
+            ));
+        }
+
+        if entry.source_sha256 != source_sha256 || entry.assets_sha256.as_deref() != assets_sha256 {
+            return Err(format!(
+                "Version `{version}` is finalized (locked on {}) and its source or referenced assets changed; bump `version` and set status: \"draft\" to make edits.",
+                entry.date
+            ));
+        }
+
+        Ok(Some(entry))
+    }
+}
+
 /// Canonical `.sculta-meta.json` cross-tool handoff sidecar (§4.4).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ScultaMeta {
@@ -172,6 +361,9 @@ pub struct ScultaMeta {
     /// PCB 3D keepout boxes.
     #[serde(default)]
     pub keepouts_3d: Vec<Keepout3D>,
+    /// Optional version and date-lock provenance for deterministic rebuilds.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document_version: Option<VersionMeta>,
 }
 
 impl ScultaMeta {
@@ -251,17 +443,24 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        BoundsMeta, MetaError, ProducerMeta, SCHEMA_VERSION, SIDECAR_SUFFIX, ScultaMeta,
-        SemanticAnchor, sha256_hex, sidecar_path_for,
+        BoundsMeta, LOCK_SCHEMA_VERSION, LOCK_SUFFIX, MetaError, ProducerMeta, SCHEMA_VERSION,
+        SIDECAR_SUFFIX, ScultaMeta, SemanticAnchor, VersionLockEntry, VersionLockFile, VersionMeta,
+        lock_path_for, sha256_hex, sidecar_path_for,
     };
 
     #[test]
     fn sidecar_path_and_sha256_match_spec() {
         assert_eq!(SCHEMA_VERSION, "1.0");
+        assert_eq!(LOCK_SCHEMA_VERSION, "1.0");
         assert_eq!(SIDECAR_SUFFIX, ".sculta-meta.json");
+        assert_eq!(LOCK_SUFFIX, ".sculta-lock.json");
         assert_eq!(
             sidecar_path_for(Path::new("architecture.svg")),
             Path::new("architecture.svg.sculta-meta.json")
+        );
+        assert_eq!(
+            lock_path_for(Path::new("deck.typ")),
+            Path::new("deck.typ.sculta-lock.json")
         );
         assert_eq!(
             sha256_hex(b""),
@@ -305,6 +504,12 @@ mod tests {
             safe_zones: Vec::new(),
             timing_cues: Vec::new(),
             keepouts_3d: Vec::new(),
+            document_version: Some(VersionMeta {
+                version: String::from("1.0.0"),
+                status: String::from("final"),
+                date: String::from("2026-12-17"),
+                finalized: true,
+            }),
         };
 
         let sidecar = ScultaMeta::write_for_artifact(&artifact, &meta).unwrap();
@@ -314,6 +519,117 @@ mod tests {
         let mut bad = meta;
         bad.schema_version = String::from("2.0");
         assert!(matches!(bad.validate(), Err(MetaError::InvalidSchema(_))));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn version_lockfile_roundtrip_idempotence_and_drift_rejection() {
+        let dir = std::env::temp_dir().join("sculta_meta_lockfile_test");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let lock_path = lock_path_for(&dir.join("deck.typ"));
+
+        let mut lock = VersionLockFile::new("sculta-doc");
+        let entry = VersionLockEntry {
+            date: String::from("2026-12-17"),
+            source_sha256: sha256_hex(b"v1 source"),
+            assets_sha256: Some(sha256_hex(b"chart.svg:abc")),
+        };
+
+        lock.record_finalized("1.0.0", entry.clone()).unwrap();
+        // Idempotent finalize with identical entry succeeds.
+        lock.record_finalized("1.0.0", entry.clone()).unwrap();
+
+        // Conflict on date/hash for already-finalized version is rejected.
+        let mut modified = entry.clone();
+        modified.source_sha256 = sha256_hex(b"mutated");
+        assert!(matches!(
+            lock.record_finalized("1.0.0", modified),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        lock.write_to_path(&lock_path).unwrap();
+        let loaded = VersionLockFile::read_from_path(&lock_path).unwrap();
+        assert_eq!(loaded, lock);
+
+        // Clean verification returns locked entry.
+        assert_eq!(
+            loaded
+                .verify_against(
+                    "1.0.0",
+                    "final",
+                    Some("2026-12-17"),
+                    &entry.source_sha256,
+                    entry.assets_sha256.as_deref(),
+                )
+                .unwrap(),
+            Some(&entry)
+        );
+
+        // Draft on already finalized version is rejected.
+        assert!(
+            loaded
+                .verify_against(
+                    "1.0.0",
+                    "draft",
+                    Some("2026-12-17"),
+                    &entry.source_sha256,
+                    entry.assets_sha256.as_deref(),
+                )
+                .is_err()
+        );
+
+        // Date mismatch is rejected.
+        assert!(
+            loaded
+                .verify_against(
+                    "1.0.0",
+                    "final",
+                    Some("2026-12-18"),
+                    &entry.source_sha256,
+                    entry.assets_sha256.as_deref(),
+                )
+                .is_err()
+        );
+
+        // Source or asset drift is rejected.
+        assert!(
+            loaded
+                .verify_against(
+                    "1.0.0",
+                    "final",
+                    Some("2026-12-17"),
+                    &sha256_hex(b"edited"),
+                    entry.assets_sha256.as_deref(),
+                )
+                .is_err()
+        );
+        assert!(
+            loaded
+                .verify_against(
+                    "1.0.0",
+                    "final",
+                    Some("2026-12-17"),
+                    &entry.source_sha256,
+                    Some(&sha256_hex(b"changed_asset")),
+                )
+                .is_err()
+        );
+
+        // Bumped version passes cleanly until finalized.
+        assert_eq!(
+            loaded
+                .verify_against(
+                    "1.0.1",
+                    "draft",
+                    None,
+                    &sha256_hex(b"edited"),
+                    entry.assets_sha256.as_deref(),
+                )
+                .unwrap(),
+            None
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }

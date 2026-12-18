@@ -69,6 +69,8 @@ pub enum DiagnosticCode {
     Crossing,
     /// Minimum font/stroke readability floor (`Sculta-2D`).
     Legibility,
+    /// Unpinned finalized date or unbumped mutation of a finalized document version.
+    Reproducibility,
 }
 
 impl DiagnosticCode {
@@ -96,6 +98,7 @@ impl DiagnosticCode {
             Self::Overconstrained => "OVERCONSTRAINED",
             Self::Crossing => "CROSSING",
             Self::Legibility => "LEGIBILITY",
+            Self::Reproducibility => "REPRODUCIBILITY",
         }
     }
 }
@@ -445,11 +448,16 @@ mod tests {
             (DiagnosticCode::Overconstrained, "OVERCONSTRAINED"),
             (DiagnosticCode::Crossing, "CROSSING"),
             (DiagnosticCode::Legibility, "LEGIBILITY"),
+            (DiagnosticCode::Reproducibility, "REPRODUCIBILITY"),
         ];
 
         for (code, text) in expected {
             assert_eq!(code.as_str(), text);
         }
+        assert_eq!(
+            serde_json::to_string(&DiagnosticCode::Reproducibility).unwrap(),
+            "\"REPRODUCIBILITY\""
+        );
     }
 
     #[test]
