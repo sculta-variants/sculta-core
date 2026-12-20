@@ -2,6 +2,8 @@
 //!
 //! Conforms to `docs/00-suite-charter.md` §4.
 
+pub mod host;
+
 pub use sculta_lint as lint;
 pub use sculta_mcp as mcp;
 pub use sculta_meta as meta;

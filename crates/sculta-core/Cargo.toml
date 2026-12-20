@@ -7,10 +7,14 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = ["native"]
+native = ["sculta-mcp/native", "sculta-meta/native"]
+
 [dependencies]
 sculta-lint.workspace = true
-sculta-mcp.workspace = true
-sculta-meta.workspace = true
+sculta-mcp = { workspace = true, default-features = false }
+sculta-meta = { workspace = true, default-features = false }
 sculta-proof.workspace = true
 sculta-tx.workspace = true
 

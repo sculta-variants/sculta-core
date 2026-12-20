@@ -2,7 +2,11 @@
 //! and standardized process exit codes.
 //!
 //! Conforms to `docs/00-suite-charter.md` §4.1–§4.2.
+//!
+//! [`serve_stdio`] requires the default-on `native` feature. Pure-memory dispatch
+//! (`handle_jsonrpc_value`) and schema validation remain available on `wasm32`.
 
+#[cfg(feature = "native")]
 use std::io::{self, BufRead, Write};
 
 use sculta_proof::base64_encode;
@@ -250,6 +254,9 @@ fn jsonrpc_error(id: Value, code: i32, message: &str) -> Value {
 }
 
 /// Runs a newline-delimited JSON-RPC 2.0 MCP server over stdin/stdout.
+///
+/// Requires the `native` feature.
+#[cfg(feature = "native")]
 pub fn serve_stdio<B: McpBackend>(backend: &mut B) -> io::Result<()> {
     let stdin = io::stdin();
     let stdout = io::stdout();

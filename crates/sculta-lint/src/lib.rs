@@ -71,6 +71,14 @@ pub enum DiagnosticCode {
     Legibility,
     /// Unpinned finalized date or unbumped mutation of a finalized document version.
     Reproducibility,
+    /// Non-zero baseline, zero-value sliver, lie-factor drift, or invalid log/area scale.
+    ScaleIntegrity,
+    /// Missing units/denominators/uncertainty, silent interpolation, or inventory mismatch.
+    EvidenceCompleteness,
+    /// Grayscale/CVD distinctness, colormap monotonicity, contrast floor, or numeric typography.
+    PerceptualEncoding,
+    /// Decorative clutter, redundant legends, or clipped interval caps.
+    DataInkHygiene,
 }
 
 impl DiagnosticCode {
@@ -99,6 +107,10 @@ impl DiagnosticCode {
             Self::Crossing => "CROSSING",
             Self::Legibility => "LEGIBILITY",
             Self::Reproducibility => "REPRODUCIBILITY",
+            Self::ScaleIntegrity => "SCALE_INTEGRITY",
+            Self::EvidenceCompleteness => "EVIDENCE_COMPLETENESS",
+            Self::PerceptualEncoding => "PERCEPTUAL_ENCODING",
+            Self::DataInkHygiene => "DATA_INK_HYGIENE",
         }
     }
 }
@@ -293,6 +305,79 @@ pub fn srgb_to_linear(channel: f64) -> f64 {
     }
 }
 
+/// Converts a normalized linear luminance channel (`0.0..=1.0`) to sRGB space (IEC 61966-2-1).
+#[must_use]
+pub fn linear_to_srgb(channel: f64) -> f64 {
+    let c = channel.clamp(0.0, 1.0);
+    if c <= 0.003_130_8 {
+        c * 12.92
+    } else {
+        1.055 * c.powf(1.0 / 2.4) - 0.055
+    }
+}
+
+fn linear_to_srgb_u8(channel: f64) -> u8 {
+    (linear_to_srgb(channel) * 255.0).round().clamp(0.0, 255.0) as u8
+}
+
+/// Color-vision deficiency simulation modes for perceptual encoding checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CvdKind {
+    /// Achromatic WCAG 2.1 relative-luminance grayscale.
+    Grayscale,
+    /// Simulated red-cone dichromacy (protanopia).
+    Protanopia,
+    /// Simulated green-cone dichromacy (deuteranopia).
+    Deuteranopia,
+    /// Simulated blue-cone dichromacy (tritanopia).
+    Tritanopia,
+}
+
+/// Simulates grayscale or dichromatic color-vision deficiency on an 8-bit sRGB color.
+///
+/// Uses WCAG 2.1 [`relative_luminance`] for [`CvdKind::Grayscale`] and Viénot (1999) /
+/// Brettel linear-RGB 3×3 projection matrices for protanopia, deuteranopia, and tritanopia.
+#[must_use]
+pub fn simulate_cvd_rgb(rgb: [u8; 3], kind: CvdKind) -> [u8; 3] {
+    if kind == CvdKind::Grayscale {
+        let gray = linear_to_srgb_u8(relative_luminance(rgb));
+        return [gray, gray, gray];
+    }
+
+    let r = srgb_to_linear(f64::from(rgb[0]) / 255.0);
+    let g = srgb_to_linear(f64::from(rgb[1]) / 255.0);
+    let b = srgb_to_linear(f64::from(rgb[2]) / 255.0);
+
+    let matrix: [[f64; 3]; 3] = match kind {
+        CvdKind::Protanopia => [
+            [0.112_38, 0.887_62, 0.0],
+            [0.112_38, 0.887_62, 0.0],
+            [0.004_01, -0.004_01, 1.0],
+        ],
+        CvdKind::Deuteranopia => [
+            [0.292_75, 0.707_25, 0.0],
+            [0.292_75, 0.707_25, 0.0],
+            [-0.022_34, 0.022_34, 1.0],
+        ],
+        CvdKind::Tritanopia => [
+            [1.0, 0.144_61, -0.144_61],
+            [0.0, 0.859_24, 0.140_76],
+            [0.0, 0.859_24, 0.140_76],
+        ],
+        CvdKind::Grayscale => unreachable!("handled above"),
+    };
+
+    let lr = matrix[0][0] * r + matrix[0][1] * g + matrix[0][2] * b;
+    let lg = matrix[1][0] * r + matrix[1][1] * g + matrix[1][2] * b;
+    let lb = matrix[2][0] * r + matrix[2][1] * g + matrix[2][2] * b;
+
+    [
+        linear_to_srgb_u8(lr),
+        linear_to_srgb_u8(lg),
+        linear_to_srgb_u8(lb),
+    ]
+}
+
 /// Computes WCAG 2.1 relative luminance for an 8-bit sRGB color (`[r, g, b]`).
 #[must_use]
 pub fn relative_luminance(rgb: [u8; 3]) -> f64 {
@@ -309,6 +394,23 @@ pub fn contrast_ratio(fg: [u8; 3], bg: [u8; 3]) -> f64 {
     let l2 = relative_luminance(bg);
     let (bright, dark) = if l1 >= l2 { (l1, l2) } else { (l2, l1) };
     (bright + 0.05) / (dark + 0.05)
+}
+
+/// Returns the minimum WCAG 2.1 contrast ratio across normal vision and all four [`CvdKind`] modes.
+#[must_use]
+pub fn min_cvd_contrast_ratio(fg: [u8; 3], bg: [u8; 3]) -> f64 {
+    let kinds = [
+        CvdKind::Grayscale,
+        CvdKind::Protanopia,
+        CvdKind::Deuteranopia,
+        CvdKind::Tritanopia,
+    ];
+    let mut min_ratio = contrast_ratio(fg, bg);
+    for kind in kinds {
+        let ratio = contrast_ratio(simulate_cvd_rgb(fg, kind), simulate_cvd_rgb(bg, kind));
+        min_ratio = min_ratio.min(ratio);
+    }
+    min_ratio
 }
 
 /// Axis-aligned 2D bounding rectangle `(x0 <= x1, y0 <= y1)`.
@@ -421,8 +523,9 @@ pub fn find_overlaps<T: Clone + Ord>(items: &[SpatialItem<T>], min_area: f64) ->
 #[cfg(test)]
 mod tests {
     use super::{
-        Diagnostic, DiagnosticCode, LintReport, Location, Rect2D, Severity, SpatialItem,
-        WCAG_AA_LARGE, WCAG_AA_NORMAL, contrast_ratio, find_overlaps,
+        CvdKind, Diagnostic, DiagnosticCode, LintReport, Location, Rect2D, Severity, SpatialItem,
+        WCAG_AA_LARGE, WCAG_AA_NORMAL, contrast_ratio, find_overlaps, linear_to_srgb,
+        min_cvd_contrast_ratio, simulate_cvd_rgb, srgb_to_linear,
     };
 
     #[test]
@@ -449,15 +552,24 @@ mod tests {
             (DiagnosticCode::Crossing, "CROSSING"),
             (DiagnosticCode::Legibility, "LEGIBILITY"),
             (DiagnosticCode::Reproducibility, "REPRODUCIBILITY"),
+            (DiagnosticCode::ScaleIntegrity, "SCALE_INTEGRITY"),
+            (
+                DiagnosticCode::EvidenceCompleteness,
+                "EVIDENCE_COMPLETENESS",
+            ),
+            (DiagnosticCode::PerceptualEncoding, "PERCEPTUAL_ENCODING"),
+            (DiagnosticCode::DataInkHygiene, "DATA_INK_HYGIENE"),
         ];
 
+        assert_eq!(expected.len(), 25);
         for (code, text) in expected {
             assert_eq!(code.as_str(), text);
+            let serialized = serde_json::to_string(&code).expect("serialize DiagnosticCode");
+            assert_eq!(serialized, format!("\"{text}\""));
+            let roundtrip: DiagnosticCode =
+                serde_json::from_str(&serialized).expect("deserialize DiagnosticCode");
+            assert_eq!(roundtrip, code);
         }
-        assert_eq!(
-            serde_json::to_string(&DiagnosticCode::Reproducibility).unwrap(),
-            "\"REPRODUCIBILITY\""
-        );
     }
 
     #[test]
@@ -509,6 +621,77 @@ mod tests {
         let same = contrast_ratio([128, 128, 128], [128, 128, 128]);
         assert!((same - 1.0).abs() < 1e-6);
         assert!(same < WCAG_AA_LARGE);
+    }
+
+    #[test]
+    fn cvd_simulation_and_min_contrast_helpers() {
+        fn rgb_distance(a: [u8; 3], b: [u8; 3]) -> f64 {
+            let dr = f64::from(a[0]) - f64::from(b[0]);
+            let dg = f64::from(a[1]) - f64::from(b[1]);
+            let db = f64::from(a[2]) - f64::from(b[2]);
+            (dr * dr + dg * dg + db * db).sqrt()
+        }
+
+        for byte in 0..=255u8 {
+            let roundtrip =
+                (linear_to_srgb(srgb_to_linear(f64::from(byte) / 255.0)) * 255.0).round() as u8;
+            assert_eq!(roundtrip, byte);
+        }
+
+        let modes = [
+            CvdKind::Grayscale,
+            CvdKind::Protanopia,
+            CvdKind::Deuteranopia,
+            CvdKind::Tritanopia,
+        ];
+
+        for mode in modes {
+            let same_fg = simulate_cvd_rgb([93, 148, 211], mode);
+            assert!((contrast_ratio(same_fg, same_fg) - 1.0).abs() < 1e-6);
+
+            let black = simulate_cvd_rgb([0, 0, 0], mode);
+            let white = simulate_cvd_rgb([255, 255, 255], mode);
+            assert_eq!(black, [0, 0, 0]);
+            assert_eq!(white, [255, 255, 255]);
+            assert!((contrast_ratio(black, white) - 21.0).abs() < 1e-6);
+        }
+        assert!((min_cvd_contrast_ratio([93, 148, 211], [93, 148, 211]) - 1.0).abs() < 1e-6);
+        assert!((min_cvd_contrast_ratio([0, 0, 0], [255, 255, 255]) - 21.0).abs() < 1e-6);
+
+        for sample in [[220, 38, 38], [22, 163, 74], [37, 99, 235], [234, 179, 8]] {
+            let g = simulate_cvd_rgb(sample, CvdKind::Grayscale);
+            assert_eq!(g[0], g[1]);
+            assert_eq!(g[1], g[2]);
+        }
+
+        // Classic red/green confusion pair:
+        // Under deuteranopia, luminance contrast collapses (~1.47 -> ~1.16) and chromatic
+        // separation drops sharply. Under protanopia, luminance contrast increases (~2.53)
+        // because red appears darker to protanopes, while chromatic RGB separation collapses
+        // to muddy yellow-brown (R == G).
+        let red = [220, 38, 38];
+        let green = [22, 163, 74];
+        let normal_cr = contrast_ratio(red, green);
+        let normal_dist = rgb_distance(red, green);
+
+        let protan_red = simulate_cvd_rgb(red, CvdKind::Protanopia);
+        let protan_green = simulate_cvd_rgb(green, CvdKind::Protanopia);
+        let protan_dist = rgb_distance(protan_red, protan_green);
+        assert!(protan_dist < normal_dist * 0.5);
+        assert_eq!(protan_red[0], protan_red[1]);
+        assert_eq!(protan_green[0], protan_green[1]);
+
+        let deutan_red = simulate_cvd_rgb(red, CvdKind::Deuteranopia);
+        let deutan_green = simulate_cvd_rgb(green, CvdKind::Deuteranopia);
+        let deutan_cr = contrast_ratio(deutan_red, deutan_green);
+        let deutan_dist = rgb_distance(deutan_red, deutan_green);
+        assert!(deutan_cr < normal_cr);
+        assert!(deutan_cr < 1.25);
+        assert!(deutan_dist < normal_dist * 0.35);
+
+        let min_cr = min_cvd_contrast_ratio(red, green);
+        assert!((min_cr - deutan_cr).abs() < 1e-9);
+        assert!(min_cr < normal_cr);
     }
 
     #[test]

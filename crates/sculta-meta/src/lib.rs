@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt::{self, Write as _};
+#[cfg(feature = "native")]
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -53,6 +54,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 #[derive(Debug)]
 pub enum MetaError {
     /// Filesystem I/O failure.
+    #[cfg(feature = "native")]
     Io(std::io::Error),
     /// JSON serialization or deserialization failure.
     Json(serde_json::Error),
@@ -63,6 +65,7 @@ pub enum MetaError {
 impl fmt::Display for MetaError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            #[cfg(feature = "native")]
             Self::Io(err) => write!(f, "sidecar I/O error: {err}"),
             Self::Json(err) => write!(f, "sidecar JSON error: {err}"),
             Self::InvalidSchema(msg) => write!(f, "invalid sidecar schema: {msg}"),
@@ -72,6 +75,7 @@ impl fmt::Display for MetaError {
 
 impl std::error::Error for MetaError {}
 
+#[cfg(feature = "native")]
 impl From<std::io::Error> for MetaError {
     fn from(value: std::io::Error) -> Self {
         Self::Io(value)
@@ -237,22 +241,35 @@ impl VersionLockFile {
         Ok(())
     }
 
-    /// Reads and validates a `.sculta-lock.json` file from `path`.
-    pub fn read_from_path(path: &Path) -> Result<Self, MetaError> {
-        let raw = fs::read_to_string(path)?;
-        let parsed: Self = serde_json::from_str(&raw)?;
+    /// Parses and validates a `.sculta-lock.json` payload from JSON text.
+    pub fn from_json_str(raw: &str) -> Result<Self, MetaError> {
+        let parsed: Self = serde_json::from_str(raw)?;
         parsed.validate()?;
         Ok(parsed)
     }
 
-    /// Validates and writes this lockfile to `path` as pretty JSON with trailing newline.
-    pub fn write_to_path(&self, path: &Path) -> Result<(), MetaError> {
+    /// Validates and serializes this lockfile as pretty JSON with a trailing newline.
+    pub fn to_json_string(&self) -> Result<String, MetaError> {
         self.validate()?;
+        let mut json = serde_json::to_string_pretty(self)?;
+        json.push('\n');
+        Ok(json)
+    }
+
+    /// Reads and validates a `.sculta-lock.json` file from `path`.
+    #[cfg(feature = "native")]
+    pub fn read_from_path(path: &Path) -> Result<Self, MetaError> {
+        let raw = fs::read_to_string(path)?;
+        Self::from_json_str(&raw)
+    }
+
+    /// Validates and writes this lockfile to `path` as pretty JSON with trailing newline.
+    #[cfg(feature = "native")]
+    pub fn write_to_path(&self, path: &Path) -> Result<(), MetaError> {
+        let json = self.to_json_string()?;
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             fs::create_dir_all(parent)?;
         }
-        let mut json = serde_json::to_string_pretty(self)?;
-        json.push('\n');
         fs::write(path, json)?;
         Ok(())
     }
@@ -418,22 +435,116 @@ impl ScultaMeta {
         Ok(())
     }
 
-    /// Reads and validates a `.sculta-meta.json` file from `path`.
-    pub fn read_from_path(path: &Path) -> Result<Self, MetaError> {
-        let raw = fs::read_to_string(path)?;
-        let parsed: Self = serde_json::from_str(&raw)?;
+    /// Parses and validates a `.sculta-meta.json` payload from JSON text.
+    pub fn from_json_str(raw: &str) -> Result<Self, MetaError> {
+        let parsed: Self = serde_json::from_str(raw)?;
         parsed.validate()?;
         Ok(parsed)
     }
 
-    /// Validates `meta` and writes `<artifact_path>.sculta-meta.json`.
-    pub fn write_for_artifact(artifact_path: &Path, meta: &Self) -> Result<PathBuf, MetaError> {
-        meta.validate()?;
-        let sidecar_path = sidecar_path_for(artifact_path);
-        let mut json = serde_json::to_string_pretty(meta)?;
+    /// Validates and serializes this sidecar as pretty JSON with a trailing newline.
+    pub fn to_json_string(&self) -> Result<String, MetaError> {
+        self.validate()?;
+        let mut json = serde_json::to_string_pretty(self)?;
         json.push('\n');
+        Ok(json)
+    }
+
+    /// Reads and validates a `.sculta-meta.json` file from `path`.
+    #[cfg(feature = "native")]
+    pub fn read_from_path(path: &Path) -> Result<Self, MetaError> {
+        let raw = fs::read_to_string(path)?;
+        Self::from_json_str(&raw)
+    }
+
+    /// Validates `meta` and writes `<artifact_path>.sculta-meta.json`.
+    #[cfg(feature = "native")]
+    pub fn write_for_artifact(artifact_path: &Path, meta: &Self) -> Result<PathBuf, MetaError> {
+        let json = meta.to_json_string()?;
+        let sidecar_path = sidecar_path_for(artifact_path);
         fs::write(&sidecar_path, json)?;
         Ok(sidecar_path)
+    }
+}
+
+/// Verification status for a quantitative figure QA gate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum QaGateStatus {
+    /// Gate passed after checking the rendered output.
+    #[serde(rename = "PASS")]
+    Pass,
+    /// Gate failed one or more required checks.
+    #[serde(rename = "FAIL")]
+    Fail,
+    /// Gate has not been verified against rendered output.
+    #[serde(rename = "NOT_VERIFIED")]
+    NotVerified,
+}
+
+/// QA gate status triplet recorded inside [`FigureContract`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QaGates {
+    /// Numerical/structural data-to-geometry check status.
+    pub data_geometry: QaGateStatus,
+    /// Delivery-size and perceptual visual check status.
+    pub visual: QaGateStatus,
+    /// Format and vector/raster layer integrity check status.
+    pub formats: QaGateStatus,
+}
+
+/// Standalone quantitative figure provenance and QA contract (`docs/08-viz-tufte-and-web-plan.md` §2.3).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct FigureContract {
+    /// Measurement units for quantitative axes or values.
+    pub units: String,
+    /// Named denominators or sample counts (must be finite and non-negative).
+    #[serde(default)]
+    pub denominators: BTreeMap<String, f64>,
+    /// Scale family identifier (e.g., `"linear_zero_base"`).
+    pub scale_type: String,
+    /// Optional uncertainty definition (e.g., `"p50_p95_empirical_quantiles"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub uncertainty_def: Option<String>,
+    /// Optional missing-observation policy (e.g., `"break_gap_and_flag"`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub missing_policy: Option<String>,
+    /// Optional hex SHA-256 of the frozen source dataset.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_data_sha256: Option<String>,
+    /// Layers rendered as pure vector geometry.
+    #[serde(default)]
+    pub vector_layers: Vec<String>,
+    /// Layers rendered as rasterized buffers.
+    #[serde(default)]
+    pub raster_layers: Vec<String>,
+    /// Optional accessible alternative text description.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub alt_text: Option<String>,
+    /// Verification status for data/geometry, visual, and format QA gates.
+    pub qa_gates: QaGates,
+}
+
+impl FigureContract {
+    /// Validates non-empty `units` and `scale_type`, plus finite non-negative denominators.
+    pub fn validate(&self) -> Result<(), MetaError> {
+        if self.units.trim().is_empty() {
+            return Err(MetaError::InvalidSchema(String::from(
+                "figure_contract.units must not be empty",
+            )));
+        }
+        if self.scale_type.trim().is_empty() {
+            return Err(MetaError::InvalidSchema(String::from(
+                "figure_contract.scale_type must not be empty",
+            )));
+        }
+        for (name, value) in &self.denominators {
+            if !value.is_finite() || *value < 0.0 {
+                return Err(MetaError::InvalidSchema(format!(
+                    "figure_contract.denominators[{name}] must be finite and non-negative"
+                )));
+            }
+        }
+        Ok(())
     }
 }
 
@@ -443,37 +554,13 @@ mod tests {
     use std::path::Path;
 
     use super::{
-        BoundsMeta, LOCK_SCHEMA_VERSION, LOCK_SUFFIX, MetaError, ProducerMeta, SCHEMA_VERSION,
-        SIDECAR_SUFFIX, ScultaMeta, SemanticAnchor, VersionLockEntry, VersionLockFile, VersionMeta,
-        lock_path_for, sha256_hex, sidecar_path_for,
+        BoundsMeta, FigureContract, LOCK_SCHEMA_VERSION, LOCK_SUFFIX, MetaError, ProducerMeta,
+        QaGateStatus, QaGates, SCHEMA_VERSION, SIDECAR_SUFFIX, ScultaMeta, SemanticAnchor,
+        VersionLockEntry, VersionLockFile, VersionMeta, lock_path_for, sha256_hex,
+        sidecar_path_for,
     };
 
-    #[test]
-    fn sidecar_path_and_sha256_match_spec() {
-        assert_eq!(SCHEMA_VERSION, "1.0");
-        assert_eq!(LOCK_SCHEMA_VERSION, "1.0");
-        assert_eq!(SIDECAR_SUFFIX, ".sculta-meta.json");
-        assert_eq!(LOCK_SUFFIX, ".sculta-lock.json");
-        assert_eq!(
-            sidecar_path_for(Path::new("architecture.svg")),
-            Path::new("architecture.svg.sculta-meta.json")
-        );
-        assert_eq!(
-            lock_path_for(Path::new("deck.typ")),
-            Path::new("deck.typ.sculta-lock.json")
-        );
-        assert_eq!(
-            sha256_hex(b""),
-            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        );
-    }
-
-    #[test]
-    fn roundtrip_write_and_read_validation() {
-        let dir = std::env::temp_dir().join("sculta_meta_roundtrip_test");
-        std::fs::create_dir_all(&dir).unwrap();
-        let artifact = dir.join("deck.pdf");
-
+    fn sample_meta() -> ScultaMeta {
         let mut anchors = BTreeMap::new();
         anchors.insert(
             String::from("title_slide"),
@@ -484,7 +571,7 @@ mod tests {
             },
         );
 
-        let meta = ScultaMeta {
+        ScultaMeta {
             schema_version: String::from(SCHEMA_VERSION),
             producer: ProducerMeta {
                 tool: String::from("sculta-doc"),
@@ -510,7 +597,170 @@ mod tests {
                 date: String::from("2026-12-17"),
                 finalized: true,
             }),
+        }
+    }
+
+    #[test]
+    fn sidecar_path_and_sha256_match_spec() {
+        assert_eq!(SCHEMA_VERSION, "1.0");
+        assert_eq!(LOCK_SCHEMA_VERSION, "1.0");
+        assert_eq!(SIDECAR_SUFFIX, ".sculta-meta.json");
+        assert_eq!(LOCK_SUFFIX, ".sculta-lock.json");
+        assert_eq!(
+            sidecar_path_for(Path::new("architecture.svg")),
+            Path::new("architecture.svg.sculta-meta.json")
+        );
+        assert_eq!(
+            lock_path_for(Path::new("deck.typ")),
+            Path::new("deck.typ.sculta-lock.json")
+        );
+        assert_eq!(
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+        );
+    }
+
+    #[test]
+    fn pure_memory_meta_and_lockfile_json_roundtrip() {
+        let meta = sample_meta();
+        let json = meta.to_json_string().expect("serialize ScultaMeta");
+        assert!(json.ends_with('\n'));
+        let parsed = ScultaMeta::from_json_str(&json).expect("parse ScultaMeta");
+        assert_eq!(parsed, meta);
+
+        let mut bad_meta = meta;
+        bad_meta.schema_version = String::from("2.0");
+        assert!(matches!(
+            bad_meta.to_json_string(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut lock = VersionLockFile::new("sculta-doc");
+        lock.record_finalized(
+            "1.0.0",
+            VersionLockEntry {
+                date: String::from("2026-12-17"),
+                source_sha256: sha256_hex(b"v1 source"),
+                assets_sha256: None,
+            },
+        )
+        .expect("record finalized version");
+        let lock_json = lock.to_json_string().expect("serialize VersionLockFile");
+        assert!(lock_json.ends_with('\n'));
+        let parsed_lock =
+            VersionLockFile::from_json_str(&lock_json).expect("parse VersionLockFile");
+        assert_eq!(parsed_lock, lock);
+
+        let mut bad_lock = lock;
+        bad_lock.schema_version = String::from("9.9");
+        assert!(matches!(
+            bad_lock.to_json_string(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+    }
+
+    #[test]
+    fn figure_contract_serde_and_validation() {
+        let contract = FigureContract {
+            units: String::from("ms"),
+            denominators: BTreeMap::from([
+                (String::from("n_tasks"), 20.0),
+                (String::from("warm_runs_per_task"), 5.0),
+            ]),
+            scale_type: String::from("linear_zero_base"),
+            uncertainty_def: Some(String::from("p50_p95_empirical_quantiles")),
+            missing_policy: Some(String::from("break_gap_and_flag")),
+            source_data_sha256: Some(String::from("9f86d081")),
+            vector_layers: vec![String::from("axes"), String::from("intervals")],
+            raster_layers: Vec::new(),
+            alt_text: Some(String::from(
+                "Warm median and p95 latency dot-interval plot.",
+            )),
+            qa_gates: QaGates {
+                data_geometry: QaGateStatus::Pass,
+                visual: QaGateStatus::Fail,
+                formats: QaGateStatus::NotVerified,
+            },
         };
+        contract.validate().expect("valid figure contract");
+
+        let value = serde_json::to_value(&contract).expect("serialize FigureContract");
+        assert_eq!(value["qa_gates"]["data_geometry"], "PASS");
+        assert_eq!(value["qa_gates"]["visual"], "FAIL");
+        assert_eq!(value["qa_gates"]["formats"], "NOT_VERIFIED");
+
+        let roundtrip: FigureContract =
+            serde_json::from_value(value).expect("deserialize FigureContract");
+        assert_eq!(roundtrip, contract);
+
+        let minimal = FigureContract {
+            units: String::from("pt"),
+            denominators: BTreeMap::new(),
+            scale_type: String::from("linear"),
+            uncertainty_def: None,
+            missing_policy: None,
+            source_data_sha256: None,
+            vector_layers: Vec::new(),
+            raster_layers: Vec::new(),
+            alt_text: None,
+            qa_gates: QaGates {
+                data_geometry: QaGateStatus::NotVerified,
+                visual: QaGateStatus::NotVerified,
+                formats: QaGateStatus::NotVerified,
+            },
+        };
+        let min_value = serde_json::to_value(&minimal).expect("serialize minimal FigureContract");
+        assert!(min_value.get("uncertainty_def").is_none());
+        assert!(min_value.get("missing_policy").is_none());
+        assert!(min_value.get("source_data_sha256").is_none());
+        assert!(min_value.get("alt_text").is_none());
+
+        let mut bad_units = minimal.clone();
+        bad_units.units = String::from("   ");
+        assert!(matches!(
+            bad_units.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut bad_scale = minimal.clone();
+        bad_scale.scale_type = String::new();
+        assert!(matches!(
+            bad_scale.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut nan_denom = minimal.clone();
+        nan_denom.denominators.insert(String::from("n"), f64::NAN);
+        assert!(matches!(
+            nan_denom.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut neg_denom = minimal.clone();
+        neg_denom.denominators.insert(String::from("n"), -1.0);
+        assert!(matches!(
+            neg_denom.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut inf_denom = minimal;
+        inf_denom
+            .denominators
+            .insert(String::from("n"), f64::INFINITY);
+        assert!(matches!(
+            inf_denom.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+    }
+
+    #[cfg(feature = "native")]
+    #[test]
+    fn roundtrip_write_and_read_validation() {
+        let dir = std::env::temp_dir().join("sculta_meta_roundtrip_test");
+        std::fs::create_dir_all(&dir).unwrap();
+        let artifact = dir.join("deck.pdf");
+
+        let meta = sample_meta();
 
         let sidecar = ScultaMeta::write_for_artifact(&artifact, &meta).unwrap();
         let loaded = ScultaMeta::read_from_path(&sidecar).unwrap();
@@ -523,6 +773,7 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(feature = "native")]
     #[test]
     fn version_lockfile_roundtrip_idempotence_and_drift_rejection() {
         let dir = std::env::temp_dir().join("sculta_meta_lockfile_test");
