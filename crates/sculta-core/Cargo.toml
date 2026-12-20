@@ -9,7 +9,7 @@ publish.workspace = true
 
 [features]
 default = ["native"]
-native = ["sculta-mcp/native", "sculta-meta/native"]
+native = ["sculta-mcp/native", "sculta-meta/native", "dep:libc"]
 
 [dependencies]
 sculta-lint.workspace = true
@@ -17,6 +17,9 @@ sculta-mcp = { workspace = true, default-features = false }
 sculta-meta = { workspace = true, default-features = false }
 sculta-proof.workspace = true
 sculta-tx.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = { version = "0.2", optional = true }
 
 [lints]
 workspace = true

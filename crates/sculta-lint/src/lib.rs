@@ -322,6 +322,7 @@ fn linear_to_srgb_u8(channel: f64) -> u8 {
 
 /// Color-vision deficiency simulation modes for perceptual encoding checks.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CvdKind {
     /// Achromatic WCAG 2.1 relative-luminance grayscale.
     Grayscale,
@@ -335,8 +336,10 @@ pub enum CvdKind {
 
 /// Simulates grayscale or dichromatic color-vision deficiency on an 8-bit sRGB color.
 ///
-/// Uses WCAG 2.1 [`relative_luminance`] for [`CvdKind::Grayscale`] and Viénot (1999) /
-/// Brettel linear-RGB 3×3 projection matrices for protanopia, deuteranopia, and tritanopia.
+/// Uses WCAG 2.1 [`relative_luminance`] for [`CvdKind::Grayscale`] and Viénot (1999)
+/// single-matrix linear-RGB 3×3 projections for protanopia, deuteranopia, and tritanopia.
+/// Note: single-matrix tritanopia is a fast approximation (less exact than Brettel's
+/// two-half-plane projection for extreme hues).
 #[must_use]
 pub fn simulate_cvd_rgb(rgb: [u8; 3], kind: CvdKind) -> [u8; 3] {
     if kind == CvdKind::Grayscale {
@@ -396,17 +399,17 @@ pub fn contrast_ratio(fg: [u8; 3], bg: [u8; 3]) -> f64 {
     (bright + 0.05) / (dark + 0.05)
 }
 
-/// Returns the minimum WCAG 2.1 contrast ratio across normal vision and all four [`CvdKind`] modes.
+/// Returns the minimum WCAG 2.1 contrast ratio across normal vision (exact luminance,
+/// matching grayscale without 8-bit re-quantization jitter) and dichromatic
+/// [`CvdKind::Protanopia`], [`CvdKind::Deuteranopia`], and [`CvdKind::Tritanopia`] modes.
 #[must_use]
 pub fn min_cvd_contrast_ratio(fg: [u8; 3], bg: [u8; 3]) -> f64 {
-    let kinds = [
-        CvdKind::Grayscale,
+    let mut min_ratio = contrast_ratio(fg, bg);
+    for kind in [
         CvdKind::Protanopia,
         CvdKind::Deuteranopia,
         CvdKind::Tritanopia,
-    ];
-    let mut min_ratio = contrast_ratio(fg, bg);
-    for kind in kinds {
+    ] {
         let ratio = contrast_ratio(simulate_cvd_rgb(fg, kind), simulate_cvd_rgb(bg, kind));
         min_ratio = min_ratio.min(ratio);
     }
@@ -692,6 +695,22 @@ mod tests {
         let min_cr = min_cvd_contrast_ratio(red, green);
         assert!((min_cr - deutan_cr).abs() < 1e-9);
         assert!(min_cr < normal_cr);
+
+        // Saturated blue under tritanopia shifts green/blue channels to teal (G == B, non-identity).
+        let tritan_blue = simulate_cvd_rgb([0, 0, 255], CvdKind::Tritanopia);
+        assert_ne!(tritan_blue, [0, 0, 255]);
+        assert_eq!(tritan_blue[1], tritan_blue[2]);
+        assert!(tritan_blue[1] > 80);
+
+        // CvdKind serializes as snake_case.
+        assert_eq!(
+            serde_json::to_string(&CvdKind::Deuteranopia).unwrap(),
+            "\"deuteranopia\""
+        );
+        assert_eq!(
+            serde_json::from_str::<CvdKind>("\"tritanopia\"").unwrap(),
+            CvdKind::Tritanopia
+        );
     }
 
     #[test]

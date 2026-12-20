@@ -228,6 +228,7 @@ dependencies = [
 name = "sculta-core"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "sculta-lint",
  "sculta-mcp",
  "sculta-meta",

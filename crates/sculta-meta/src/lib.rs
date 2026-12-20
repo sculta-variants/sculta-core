@@ -525,7 +525,9 @@ pub struct FigureContract {
 }
 
 impl FigureContract {
-    /// Validates non-empty `units` and `scale_type`, plus finite non-negative denominators.
+    /// Validates non-empty `units` and `scale_type`, finite non-negative non-`-0.0`
+    /// denominators, optional 64-hex `source_data_sha256`, non-blank `alt_text`, and
+    /// disjoint `vector_layers`/`raster_layers`.
     pub fn validate(&self) -> Result<(), MetaError> {
         if self.units.trim().is_empty() {
             return Err(MetaError::InvalidSchema(String::from(
@@ -538,9 +540,30 @@ impl FigureContract {
             )));
         }
         for (name, value) in &self.denominators {
-            if !value.is_finite() || *value < 0.0 {
+            if !value.is_finite() || value.is_sign_negative() {
                 return Err(MetaError::InvalidSchema(format!(
                     "figure_contract.denominators[{name}] must be finite and non-negative"
+                )));
+            }
+        }
+        if let Some(hash) = &self.source_data_sha256
+            && (hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()))
+        {
+            return Err(MetaError::InvalidSchema(String::from(
+                "figure_contract.source_data_sha256 must be exactly 64 hexadecimal characters",
+            )));
+        }
+        if let Some(alt) = &self.alt_text
+            && alt.trim().is_empty()
+        {
+            return Err(MetaError::InvalidSchema(String::from(
+                "figure_contract.alt_text must not be blank when provided",
+            )));
+        }
+        for layer in &self.vector_layers {
+            if self.raster_layers.contains(layer) {
+                return Err(MetaError::InvalidSchema(format!(
+                    "figure_contract layer `{layer}` cannot be listed as both vector and raster"
                 )));
             }
         }
@@ -670,7 +693,7 @@ mod tests {
             scale_type: String::from("linear_zero_base"),
             uncertainty_def: Some(String::from("p50_p95_empirical_quantiles")),
             missing_policy: Some(String::from("break_gap_and_flag")),
-            source_data_sha256: Some(String::from("9f86d081")),
+            source_data_sha256: Some(sha256_hex(b"dataset")),
             vector_layers: vec![String::from("axes"), String::from("intervals")],
             raster_layers: Vec::new(),
             alt_text: Some(String::from(
@@ -743,12 +766,41 @@ mod tests {
             Err(MetaError::InvalidSchema(_))
         ));
 
-        let mut inf_denom = minimal;
+        let mut inf_denom = minimal.clone();
         inf_denom
             .denominators
             .insert(String::from("n"), f64::INFINITY);
         assert!(matches!(
             inf_denom.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut neg_zero = minimal.clone();
+        neg_zero.denominators.insert(String::from("n"), -0.0);
+        assert!(matches!(
+            neg_zero.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut bad_hash = minimal.clone();
+        bad_hash.source_data_sha256 = Some(String::from("9f86d081"));
+        assert!(matches!(
+            bad_hash.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut bad_alt = minimal.clone();
+        bad_alt.alt_text = Some(String::from("   "));
+        assert!(matches!(
+            bad_alt.validate(),
+            Err(MetaError::InvalidSchema(_))
+        ));
+
+        let mut overlap = minimal;
+        overlap.vector_layers = vec![String::from("points")];
+        overlap.raster_layers = vec![String::from("points")];
+        assert!(matches!(
+            overlap.validate(),
             Err(MetaError::InvalidSchema(_))
         ));
     }
