@@ -170,18 +170,57 @@ pub trait McpBackend {
     fn call_tool(&mut self, name: &str, args: Value) -> ToolCallResult;
 }
 
-/// Dispatches a single JSON-RPC 2.0 request value against `backend`.
+/// Dispatches a JSON-RPC 2.0 request or batch against `backend`.
 ///
-/// Returns `None` for notifications (messages without an `id` or `notifications/*`).
+/// Returns `None` for a notification or a batch containing only notifications.
 pub fn handle_jsonrpc_value<B: McpBackend>(backend: &mut B, req: Value) -> Option<Value> {
-    let method = req.get("method").and_then(Value::as_str).unwrap_or("");
-    let id = req.get("id").cloned();
+    let Value::Array(requests) = req else {
+        return handle_jsonrpc_request(backend, req);
+    };
+    if requests.is_empty() {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: empty batch",
+        ));
+    }
 
-    if method == "notifications/initialized" || id.is_none() {
+    let responses: Vec<_> = requests
+        .into_iter()
+        .filter_map(|request| handle_jsonrpc_request(backend, request))
+        .collect();
+    (!responses.is_empty()).then_some(Value::Array(responses))
+}
+
+fn handle_jsonrpc_request<B: McpBackend>(backend: &mut B, req: Value) -> Option<Value> {
+    let Value::Object(req) = req else {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: expected JSON-RPC request object",
+        ));
+    };
+    let id = req.get("id");
+    if id.is_some_and(|id| !matches!(id, Value::String(_) | Value::Number(_) | Value::Null)) {
+        return Some(jsonrpc_error(
+            Value::Null,
+            -32600,
+            "invalid request: id must be string, number, or null",
+        ));
+    }
+    let Some(method) = req.get("method").and_then(Value::as_str) else {
+        return Some(jsonrpc_error(
+            id.cloned().unwrap_or(Value::Null),
+            -32600,
+            "invalid request: missing or non-string method",
+        ));
+    };
+
+    if method == "notifications/initialized" {
         return None;
     }
 
-    let req_id = id.unwrap_or(Value::Null);
+    let req_id = id?.clone();
     match method {
         "initialize" => Some(json!({
             "jsonrpc": "2.0",
@@ -328,6 +367,26 @@ mod tests {
         }
     }
 
+    struct NoCallsBackend;
+
+    impl McpBackend for NoCallsBackend {
+        fn server_name(&self) -> &str {
+            panic!("unexpected server_name call");
+        }
+
+        fn server_version(&self) -> &str {
+            panic!("unexpected server_version call");
+        }
+
+        fn tools(&self) -> Vec<ToolDef> {
+            panic!("unexpected tools call");
+        }
+
+        fn call_tool(&mut self, name: &str, _args: Value) -> ToolCallResult {
+            panic!("unexpected tool call: {name}");
+        }
+    }
+
     #[test]
     fn exit_codes_match_charter() {
         assert_eq!(ExitCode::Success.code(), 0);
@@ -353,6 +412,174 @@ mod tests {
         assert!(validate_tool_suite(&extra, 950).is_err());
 
         assert!(validate_tool_suite(&tools, 5).is_err());
+    }
+
+    #[test]
+    fn jsonrpc_rejects_non_request_values() {
+        let expected = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "invalid request: expected JSON-RPC request object"
+            }
+        });
+        for request in [json!(5), json!(null), json!("str"), json!(true)] {
+            let response = handle_jsonrpc_value(&mut DummyBackend, request.clone());
+            assert_eq!(response.as_ref(), Some(&expected), "request: {request}");
+        }
+    }
+
+    #[test]
+    fn jsonrpc_rejects_an_empty_batch() {
+        assert_eq!(
+            handle_jsonrpc_value(&mut DummyBackend, json!([])),
+            Some(json!({
+                "jsonrpc": "2.0",
+                "id": null,
+                "error": { "code": -32600, "message": "invalid request: empty batch" }
+            }))
+        );
+    }
+
+    #[test]
+    fn jsonrpc_rejects_missing_or_non_string_methods_and_preserves_valid_ids() {
+        for (request, expected_id) in [
+            (json!({}), Value::Null),
+            (json!({ "jsonrpc": "2.0", "id": 1 }), json!(1)),
+            (
+                json!({ "jsonrpc": "2.0", "id": 1, "method": 123 }),
+                json!(1),
+            ),
+            (json!({ "id": "req", "method": null }), json!("req")),
+            (json!({ "id": null }), Value::Null),
+            (json!({ "method": 123 }), Value::Null),
+        ] {
+            assert_eq!(
+                handle_jsonrpc_value(&mut DummyBackend, request.clone()),
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": expected_id,
+                    "error": {
+                        "code": -32600,
+                        "message": "invalid request: missing or non-string method"
+                    }
+                })),
+                "request: {request}"
+            );
+        }
+    }
+
+    #[test]
+    fn jsonrpc_rejects_invalid_ids_before_dispatch() {
+        let expected = json!({
+            "jsonrpc": "2.0",
+            "id": null,
+            "error": {
+                "code": -32600,
+                "message": "invalid request: id must be string, number, or null"
+            }
+        });
+        let mut backend = NoCallsBackend;
+        let mut batch = Vec::new();
+        for id in [json!(true), json!(false), json!({}), json!([])] {
+            for mut request in [
+                json!({ "jsonrpc": "2.0", "method": "ping" }),
+                json!({
+                    "jsonrpc": "2.0",
+                    "method": "tools/call",
+                    "params": { "name": "inspect" }
+                }),
+                json!({ "jsonrpc": "2.0" }),
+            ] {
+                request["id"] = id.clone();
+                assert_eq!(
+                    handle_jsonrpc_value(&mut backend, request.clone()).as_ref(),
+                    Some(&expected),
+                    "request: {request}"
+                );
+                batch.push(request);
+            }
+        }
+        let expected_batch = vec![expected; batch.len()];
+        assert_eq!(
+            handle_jsonrpc_value(&mut backend, Value::Array(batch)),
+            Some(Value::Array(expected_batch))
+        );
+    }
+
+    #[test]
+    fn jsonrpc_echoes_valid_ids() {
+        for id in [Value::Null, json!(42), json!(1.25), json!("req")] {
+            assert_eq!(
+                handle_jsonrpc_value(
+                    &mut NoCallsBackend,
+                    json!({ "jsonrpc": "2.0", "id": id, "method": "ping" })
+                ),
+                Some(json!({ "jsonrpc": "2.0", "id": id, "result": {} }))
+            );
+        }
+    }
+
+    #[test]
+    fn jsonrpc_batch_returns_only_responses_in_request_order() {
+        let batch = json!([
+            { "jsonrpc": "2.0", "id": 1, "method": "ping" },
+            5,
+            { "jsonrpc": "2.0", "method": "notifications/initialized" }
+        ]);
+        assert_eq!(
+            handle_jsonrpc_value(&mut DummyBackend, batch),
+            Some(json!([
+                { "jsonrpc": "2.0", "id": 1, "result": {} },
+                {
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": "invalid request: expected JSON-RPC request object"
+                    }
+                }
+            ]))
+        );
+    }
+
+    #[test]
+    fn jsonrpc_rejects_nested_batches() {
+        for batch in [
+            json!([[]]),
+            json!([[{ "jsonrpc": "2.0", "id": 1, "method": "ping" }]]),
+        ] {
+            assert_eq!(
+                handle_jsonrpc_value(&mut DummyBackend, batch),
+                Some(json!([{
+                    "jsonrpc": "2.0",
+                    "id": null,
+                    "error": {
+                        "code": -32600,
+                        "message": "invalid request: expected JSON-RPC request object"
+                    }
+                }]))
+            );
+        }
+    }
+
+    #[test]
+    fn jsonrpc_notifications_produce_no_response() {
+        let notifications = [
+            json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+            json!({ "jsonrpc": "2.0", "method": "ping" }),
+        ];
+        for notification in &notifications {
+            assert_eq!(
+                handle_jsonrpc_value(&mut NoCallsBackend, notification.clone()),
+                None
+            );
+        }
+        assert_eq!(
+            handle_jsonrpc_value(&mut NoCallsBackend, json!(notifications)),
+            None
+        );
     }
 
     #[test]
